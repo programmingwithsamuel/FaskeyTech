@@ -89,7 +89,8 @@ This workflow only performs the daily request; it does **not** guarantee that Su
 - Visit `/admin/login` and sign in with the account you created in Supabase.
 - Use the sidebar to edit your profile, about text, skills, projects, education, experience, certificates, gallery, services, testimonials, writing, social links, and appearance.
 - Use **Save changes** to store edits in Supabase. Saved content is shown on the public website.
-- The Media library uploads files to Supabase Storage and copies the public URL when the browser permits clipboard access. Paste that URL into the matching content field.
+- Profile, project, gallery, certificate, and other supported image/media fields have an **Upload** control. Choose a file to upload it to Supabase Storage; the URL is added to the draft and an image preview appears. For a project's multiple-image field, add images one at a time. Save changes to publish the content.
+- The Media library also uploads files to Supabase Storage and copies the public URL when the browser permits clipboard access.
 - Use Settings & data to save a browser-only draft, restore it, import/export JSON, or restore the original starter content.
 
 Local drafts are kept only in the current browser and are not a cloud backup. Imported JSON is validated before replacing the current editor state. Reordering and deletion take effect online only after saving.

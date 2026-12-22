@@ -55,6 +55,46 @@ function fieldLabel(key: string): string {
   return key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/Url$/, ' URL').replace(/^./, (letter) => letter.toUpperCase())
 }
 
+function mediaAccept(field: string): string | undefined {
+  const normalized = field.toLowerCase()
+  if (['image', 'images', 'photo', 'coverimage', 'profileimage'].includes(normalized)) {
+    return 'image/jpeg,image/png,image/webp,image/gif,image/avif'
+  }
+  if (normalized === 'video') return 'video/mp4,video/webm'
+  if (normalized === 'document') return 'application/pdf'
+  return undefined
+}
+
+async function uploadPortfolioMedia(file: File): Promise<string> {
+  if (!supabase) throw new Error('Supabase is not configured.')
+
+  const allowedTypes = [
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/avif',
+    'video/mp4',
+    'video/webm',
+    'application/pdf',
+  ]
+  if (!allowedTypes.includes(file.type)) {
+    throw new Error('Choose a JPG, PNG, WebP, GIF, AVIF, MP4, WebM, or PDF file.')
+  }
+  if (file.size > 50 * 1024 * 1024) {
+    throw new Error('Files must be 50 MB or smaller.')
+  }
+
+  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '-')
+  const path = `${crypto.randomUUID()}-${safeName}`
+  const { data, error } = await supabase.storage
+    .from('portfolio-media')
+    .upload(path, file, { upsert: false })
+  if (error) throw new Error(error.message)
+
+  return supabase.storage.from('portfolio-media').getPublicUrl(data.path).data.publicUrl
+}
+
 function isLongText(key: string): boolean {
   return /description|details|body|intro|goal|testimonial|excerpt|caption|responsibilities/i.test(key)
 }
@@ -238,28 +278,36 @@ export function AdminPage({
   async function uploadMedia(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (!file || !supabase) return
-    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'video/mp4', 'video/webm', 'application/pdf']
-    if (!allowedTypes.includes(file.type)) {
-      setNotice('Choose a JPG, PNG, WebP, GIF, AVIF, MP4, WebM, or PDF file.')
-      return
-    }
+    if (!file) return
     setUploading(true)
     setNotice('')
-    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '-')
-    const path = `${Date.now()}-${safeName}`
-    const { error: uploadError } = await supabase.storage.from('portfolio-media').upload(path, file, { upsert: false })
-    setUploading(false)
-    if (uploadError) {
-      setNotice(`Upload failed: ${uploadError.message}`)
-      return
-    }
-    const { data } = supabase.storage.from('portfolio-media').getPublicUrl(path)
     try {
-      await navigator.clipboard.writeText(data.publicUrl)
-      setNotice(`Uploaded successfully. Public URL copied: ${data.publicUrl}`)
-    } catch {
-      setNotice(`Uploaded successfully. Use this public URL in a content item's image, video, or document field: ${data.publicUrl}`)
+      const publicUrl = await uploadPortfolioMedia(file)
+      try {
+        await navigator.clipboard.writeText(publicUrl)
+        setNotice(`Uploaded successfully. Public URL copied: ${publicUrl}`)
+      } catch {
+        setNotice(`Uploaded successfully. Use this public URL in a content item's media field: ${publicUrl}`)
+      }
+    } catch (uploadError) {
+      setNotice(`Upload failed: ${uploadError instanceof Error ? uploadError.message : String(uploadError)}`)
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  async function uploadEditorMedia(file: File): Promise<string> {
+    setUploading(true)
+    setNotice('')
+    try {
+      const publicUrl = await uploadPortfolioMedia(file)
+      setNotice('File uploaded. The media URL has been added to this draft; save changes to publish it.')
+      return publicUrl
+    } catch (uploadError) {
+      setNotice(`Upload failed: ${uploadError instanceof Error ? uploadError.message : String(uploadError)}`)
+      throw uploadError
+    } finally {
+      setUploading(false)
     }
   }
 
@@ -375,6 +423,7 @@ export function AdminPage({
             title={activeLabel}
             values={draft[activeSection]}
             onChange={(field, value) => setObjectValue(activeSection, field, value)}
+            onUpload={uploadEditorMedia}
           />
         )}
 
@@ -405,6 +454,7 @@ export function AdminPage({
                           field={field}
                           value={value}
                           onChange={(next) => updateEntry(index, field, next)}
+                          onUpload={uploadEditorMedia}
                         />
                       ))}
                   </div>
@@ -477,10 +527,12 @@ function ObjectEditor({
   title,
   values,
   onChange,
+  onUpload,
 }: {
   title: string
   values: EditableRecord
   onChange: (field: string, value: ContentValue) => void
+  onUpload: (file: File) => Promise<string>
 }) {
   const [newField, setNewField] = useState('')
 
@@ -497,7 +549,7 @@ function ObjectEditor({
       <div className="admin-panel object-editor">
         <div className="panel-title"><div><span className="micro-label">SINGLETON CONTENT</span><h2>Edit {title.toLowerCase()}</h2></div></div>
         <div className="entry-fields">
-          {Object.entries(values).map(([field, value]) => <FieldEditor key={field} field={field} value={value} onChange={(next) => onChange(field, next)} />)}
+          {Object.entries(values).map(([field, value]) => <FieldEditor key={field} field={field} value={value} onChange={(next) => onChange(field, next)} onUpload={onUpload} />)}
         </div>
         <form className="add-field-form" onSubmit={addField}>
           <input value={newField} onChange={(event) => setNewField(event.target.value)} placeholder="New field key (e.g. phone)" aria-label="New field key" />
@@ -512,21 +564,39 @@ function FieldEditor({
   field,
   value,
   onChange,
+  onUpload,
 }: {
   field: string
   value: ContentValue
   onChange: (value: ContentValue) => void
+  onUpload?: (file: File) => Promise<string>
 }) {
   const label = fieldLabel(field)
+  const accept = mediaAccept(field)
+  const imageUrls = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && item.startsWith('http'))
+    : accept?.startsWith('image/') && typeof value === 'string' && value.startsWith('http')
+      ? [value]
+      : []
+
   if (typeof value === 'boolean') {
     return <label className="field-toggle"><span>{label}</span><input type="checkbox" checked={value} onChange={(event) => onChange(event.target.checked)} /></label>
   }
   if (Array.isArray(value)) {
     return (
-      <label className="field-control field-wide">
-        {label}<span className="field-hint">Separate items with commas or new lines.</span>
-        <textarea value={value.join(', ')} rows={2} onChange={(event) => onChange(event.target.value.split(/[,\\n]/).map((part) => part.trim()).filter(Boolean))} />
-      </label>
+      <div className="field-control field-wide">
+        <label>{label}<textarea aria-label={label} value={value.join(', ')} rows={2} onChange={(event) => onChange(event.target.value.split(/[,\n]/).map((part) => part.trim()).filter(Boolean))} /></label>
+        <span className="field-hint">Separate items with commas or new lines.</span>
+        {accept && onUpload && (
+          <MediaUploadControl
+            accept={accept}
+            label={`Add ${label.toLowerCase()}`}
+            onUpload={onUpload}
+            onUploaded={(url) => onChange([...value.filter((item): item is string => typeof item === 'string'), url])}
+          />
+        )}
+        {imageUrls.length > 0 && <div className="field-image-previews">{imageUrls.map((url) => <img src={url} alt={`${label} preview`} key={url} loading="lazy" />)}</div>}
+      </div>
     )
   }
   if (field === 'theme') {
@@ -537,11 +607,58 @@ function FieldEditor({
   }
   const longText = isLongText(field)
   return (
-    <label className={`field-control ${longText ? 'field-wide' : ''}`}>
-      {label}
-      {longText
-        ? <textarea value={String(value ?? '')} rows={3} onChange={(event) => onChange(event.target.value)} />
-        : <input value={String(value ?? '')} onChange={(event) => onChange(event.target.value)} />}
+    <div className={`field-control ${longText ? 'field-wide' : ''}`}>
+      <label>{label}
+        {longText
+          ? <textarea aria-label={label} value={String(value ?? '')} rows={3} onChange={(event) => onChange(event.target.value)} />
+          : <input aria-label={label} value={String(value ?? '')} onChange={(event) => onChange(event.target.value)} />}
+      </label>
+      {accept && onUpload && (
+        <MediaUploadControl
+          accept={accept}
+          label={`Upload ${label.toLowerCase()}`}
+          onUpload={onUpload}
+          onUploaded={onChange}
+        />
+      )}
+      {imageUrls.length > 0 && <div className="field-image-previews">{imageUrls.map((url) => <img src={url} alt={`${label} preview`} key={url} loading="lazy" />)}</div>}
+    </div>
+  )
+}
+
+function MediaUploadControl({
+  accept,
+  label,
+  onUpload,
+  onUploaded,
+}: {
+  accept: string
+  label: string
+  onUpload: (file: File) => Promise<string>
+  onUploaded: (url: string) => void
+}) {
+  const [uploading, setUploading] = useState(false)
+
+  async function handleUpload(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setUploading(true)
+    try {
+      const url = await onUpload(file)
+      onUploaded(url)
+    } catch {
+      // The parent displays the upload error in the admin notice.
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  return (
+    <label className="media-upload-control">
+      <Upload size={14} />
+      {uploading ? 'Uploading…' : label}
+      <input type="file" accept={accept} onChange={(event) => void handleUpload(event)} disabled={uploading} />
     </label>
   )
 }
