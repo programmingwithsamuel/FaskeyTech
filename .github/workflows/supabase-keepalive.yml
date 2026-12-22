@@ -1,0 +1,76 @@
+name: Supabase keep-alive
+
+on:
+  schedule:
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  read-only-health-check:
+    name: Read-only database health check
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+    steps:
+      - name: Check existing portfolio table
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${SUPABASE_URL:-}" || -z "${SUPABASE_API_KEY:-}" ]]; then
+            echo "::error::Add the SUPABASE_URL and SUPABASE_API_KEY repository secrets before running this workflow."
+            exit 1
+          fi
+
+          base_url="${SUPABASE_URL%/}"
+          if [[ "$base_url" != https://* ]]; then
+            echo "::error::SUPABASE_URL must be an HTTPS Supabase project URL."
+            exit 1
+          fi
+
+          if [[ "$SUPABASE_API_KEY" == sb_secret_* ]]; then
+            echo "::error::Use a publishable key or legacy anon key. Secret/service-role keys are not allowed."
+            exit 1
+          fi
+
+          headers=(--header "apikey: ${SUPABASE_API_KEY}" --header "Accept: application/json")
+          if [[ "$SUPABASE_API_KEY" == sb_publishable_* ]]; then
+            :
+          else
+            if ! legacy_role="$(python3 -c 'import base64,json,os; parts=os.environ["SUPABASE_API_KEY"].split("."); payload=parts[1] if len(parts) == 3 else ""; padding="=" * (-len(payload) % 4); print(json.loads(base64.urlsafe_b64decode(payload + padding)).get("role", "invalid") if payload else "invalid")' 2>/dev/null)"; then
+              echo "::error::SUPABASE_API_KEY is not a recognized publishable key or legacy anon JWT."
+              exit 1
+            fi
+            if [[ "$legacy_role" != "anon" ]]; then
+              echo "::error::The legacy key must have the anon role. Do not use a service-role key."
+              exit 1
+            fi
+            headers+=(--header "Authorization: Bearer ${SUPABASE_API_KEY}")
+          fi
+
+          if ! http_status="$(curl \
+            --silent \
+            --show-error \
+            --connect-timeout 10 \
+            --max-time 20 \
+            --retry 2 \
+            --retry-delay 2 \
+            --retry-max-time 45 \
+            --output /dev/null \
+            --write-out '%{http_code}' \
+            "${headers[@]}" \
+            "${base_url}/rest/v1/portfolio_content?select=id&id=eq.1")"; then
+            echo "::error::Could not reach the Supabase REST endpoint (connection, TLS, or timeout failure)."
+            exit 1
+          fi
+
+          if [[ "$http_status" =~ ^2[0-9][0-9]$ ]]; then
+            echo "Supabase read-only health check succeeded (HTTP ${http_status}; portfolio_content queried, no data changed)."
+          else
+            echo "::error::Supabase health check returned HTTP ${http_status}. Check the repository secrets and project API availability."
+            exit 1
+          fi
